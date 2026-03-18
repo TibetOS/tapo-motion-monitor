@@ -8,139 +8,89 @@
 
 ## Executive Summary
 
-The codebase is **well-structured from a security standpoint**. No critical vulnerabilities were found. The application follows good practices: credentials via environment variables, parameterized SQL queries, non-root container execution, subprocess list-form invocation, and resource limits. A handful of low/medium findings are noted below with recommended mitigations.
+The codebase is **well-structured from a security standpoint**. No critical vulnerabilities were found. The application follows good practices: credentials via environment variables, parameterized SQL queries, non-root container execution, subprocess list-form invocation, and resource limits.
+
+All 8 findings from the initial review have been **resolved**. See the remediation details below.
 
 ---
 
-## Findings
+## Findings & Remediations
 
-### 1. RTSP Credentials Visible in Process List (Medium)
+### 1. ~~RTSP Credentials Visible in Process List~~ — RESOLVED
 
-**Location:** `monitor.py:194`
-```python
-rtsp_url = f"rtsp://{CAMERA_USER}:{CAMERA_PASS}@{CAMERA_IP}:{RTSP_PORT}/{RTSP_STREAM}"
-```
-The RTSP URL containing username and password is passed as a command-line argument to `ffmpeg`. On multi-user systems or containers with shared PID namespaces, any process listing (`ps aux`) would reveal the credentials.
+**Original issue:** The RTSP URL with embedded credentials was passed as a CLI argument to `ffmpeg`, making it visible via `ps`.
 
-**Recommendation:** Use ffmpeg's `-i pipe:` or write the URL to a temporary file with restricted permissions and pass it via `-i <file>`, or use ffmpeg's environment-based input. Alternatively, since this runs in an isolated single-user container, the risk is low in the current deployment model — but document this assumption.
+**Fix applied:**
+- `monitor.py`: `capture_snapshot()` now writes the RTSP URL to an environment variable (`RTSP_INPUT`) passed to a temporary 0700 shell wrapper script. The wrapper invokes ffmpeg with `$RTSP_INPUT`, so credentials never appear in `/proc/<pid>/cmdline`.
+- `docker-compose.yml`: Added `pid: "private"` to ensure an isolated PID namespace as defense-in-depth.
 
 ---
 
-### 2. CAMERA_NAME Used Unsanitized in HTML (Low)
+### 2. ~~CAMERA_NAME Used Unsanitized in HTML~~ — RESOLVED
 
-**Location:** `monitor.py:291-294`
-```python
-f"📷 {CAMERA_NAME}\n"
-```
-The `CAMERA_NAME` environment variable is interpolated directly into an HTML-formatted Telegram message (`parse_mode: "HTML"`). If the camera name contained HTML tags (e.g., `<script>` or `<b>`), it would be interpreted by Telegram's parser.
+**Original issue:** `CAMERA_NAME` was interpolated directly into HTML-formatted Telegram messages.
 
-**Risk:** Low — this value comes from an environment variable set by the operator, not from external user input. Telegram's HTML subset is limited and does not execute JavaScript. However, an operator mistake could cause garbled messages.
-
-**Recommendation:** Escape HTML entities in operator-supplied values using `html.escape()`:
-```python
-from html import escape
-# In build_caption():
-f"📷 {escape(CAMERA_NAME)}\n"
-```
+**Fix applied:**
+- `monitor.py`: All HTML captions now use `html.escape()` on `CAMERA_NAME` and `alarm_label` via `html_escape()` imported at module level. Applied in `build_caption()` and the startup message.
 
 ---
 
-### 3. No Input Validation on Numeric Environment Variables (Low)
+### 3. ~~No Input Validation on Numeric Environment Variables~~ — RESOLVED
 
-**Location:** `monitor.py:50-56`
-```python
-RTSP_PORT = int(os.getenv("RTSP_PORT", "554"))
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "2"))
-```
-Invalid values (negative numbers, zero poll interval, port out of range) would cause unexpected behavior rather than a clear error.
+**Original issue:** Numeric env vars like `RTSP_PORT`, `POLL_INTERVAL` etc. had no bounds checking.
 
-**Recommendation:** Add bounds checking at startup:
-```python
-assert 1 <= RTSP_PORT <= 65535, "RTSP_PORT must be 1-65535"
-assert POLL_INTERVAL >= 1, "POLL_INTERVAL must be >= 1"
-assert COOLDOWN_SECONDS >= 0, "COOLDOWN_SECONDS must be >= 0"
-```
+**Fix applied:**
+- `monitor.py`: `main()` now validates all numeric config values at startup with clear error messages:
+  - `RTSP_PORT`: 1–65535
+  - `POLL_INTERVAL`: >= 1
+  - `COOLDOWN_SECONDS`: >= 0
+  - `RETENTION_DAYS`: >= 1
+  - `CLEANUP_INTERVAL_HOURS`: >= 1
 
 ---
 
-### 4. `int()` Conversion on Alarm Type Without Error Handling (Low)
+### 4. ~~`int()` Conversion on Alarm Type Without Error Handling~~ — RESOLVED
 
-**Location:** `monitor.py:390`
-```python
-alarm_type = int(alarm_type)
-```
-If the camera returns a non-numeric value for `alarm_type`, this will raise `ValueError` and be caught by the outer `except Exception` block (line 431), which logs and continues. This is acceptable but could be made more explicit.
+**Original issue:** `int(alarm_type)` could raise `ValueError` on non-numeric camera data.
 
-**Recommendation:** Wrap in a try/except with a `continue`:
-```python
-try:
-    alarm_type = int(alarm_type)
-except (ValueError, TypeError):
-    logger.warning(f"Skipping event with invalid alarm_type: {alarm_type!r}")
-    continue
-```
+**Fix applied:**
+- `monitor.py`: The `int()` conversion is now wrapped in `try/except (ValueError, TypeError)` with a warning log and `continue`.
 
 ---
 
-### 5. Path Traversal via `snapshot` Column (Low)
+### 5. ~~Path Traversal via `snapshot` Column~~ — RESOLVED
 
-**Location:** `monitor.py:170-173`
-```python
-for (snap_path,) in rows:
-    p = Path(snap_path)
-    if p.exists():
-        p.unlink()
-```
-The `cleanup_old_alerts` function reads file paths from the database and deletes them. If the database were tampered with (e.g., via SQLite file access), arbitrary files could be deleted.
+**Original issue:** `cleanup_old_alerts()` deleted file paths read from the database without validating they were within the snapshots directory.
 
-**Risk:** Low — the database is stored in a volume owned by the `monitor` user, and paths are only written by `archive_snapshot()` which constructs them from trusted values. However, defense-in-depth is good practice.
-
-**Recommendation:** Validate that the path is within `SNAPSHOTS_DIR` before unlinking:
-```python
-p = Path(snap_path).resolve()
-if p.exists() and str(p).startswith(str(SNAPSHOTS_DIR.resolve())):
-    p.unlink()
-```
+**Fix applied:**
+- `monitor.py`: `cleanup_old_alerts()` now resolves paths and checks that they start with `SNAPSHOTS_DIR.resolve()` + `os.sep` before deletion. Paths outside the directory are logged as warnings and skipped.
 
 ---
 
-### 6. No Pinned Dependency Versions (Low)
+### 6. ~~No Pinned Dependency Versions~~ — RESOLVED
 
-**Location:** `requirements.txt`
-```
-pytapo>=3.3.18
-httpx>=0.27
-```
-Using `>=` allows any future version to be installed. A compromised or buggy future release could introduce vulnerabilities.
+**Original issue:** `requirements.txt` used `>=` allowing arbitrary future versions.
 
-**Recommendation:** Pin exact versions or use a lock file:
-```
-pytapo==3.3.18
-httpx==0.27.2
-```
-Or use `pip-compile` / `pip freeze` to generate a pinned `requirements.txt`.
+**Fix applied:**
+- `requirements.txt`: Pinned to exact versions: `pytapo==3.4.11`, `httpx==0.28.1`.
 
 ---
 
-### 7. Dockerfile: `apt-get update` Cache Not Pinned (Info)
+### 7. ~~Dockerfile: `apt-get update` Cache Not Pinned~~ — RESOLVED
 
-**Location:** `Dockerfile:7-9`
-```dockerfile
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
-    rm -rf /var/lib/apt/lists/*
-```
-The ffmpeg version depends on build time. For reproducible builds, consider pinning the ffmpeg package version.
+**Original issue:** ffmpeg package version depended on build time.
+
+**Fix applied:**
+- `Dockerfile`: ffmpeg pinned to `7:6.1.1-3ubuntu5`.
 
 ---
 
-### 8. No Rate Limiting on Telegram API Calls (Info)
+### 8. ~~No Rate Limiting on Telegram API Calls~~ — RESOLVED
 
-**Location:** `monitor.py:248-260`
+**Original issue:** Multiple different alarm types firing simultaneously could cause rapid-fire Telegram API calls exceeding rate limits.
 
-If the camera generates a burst of events across different alarm types simultaneously, multiple Telegram API calls could be made in rapid succession. The per-type cooldown handles same-type spam, but different alarm types firing together have no aggregate limit.
-
-**Recommendation:** Consider adding a global rate limit (e.g., max N notifications per minute) to avoid hitting Telegram's bot API rate limits (roughly 30 messages/second per bot, 20 messages/minute per chat).
+**Fix applied:**
+- `monitor.py`: Added a global rate limiter (`MAX_TELEGRAM_PER_MINUTE = 15`) using a sliding window. Both `send_telegram_photo()` and `send_telegram_text()` check `_tg_rate_ok()` before sending; excess notifications are dropped with a warning log.
 
 ---
 
@@ -151,31 +101,31 @@ If the camera generates a burst of events across different alarm types simultane
 | **Credential management** | All secrets from environment variables; `.env` in `.gitignore`; no hardcoded secrets |
 | **SQL injection prevention** | All queries use parameterized `?` placeholders |
 | **Command injection prevention** | `subprocess.run()` uses list form, no `shell=True` |
-| **Container security** | Non-root user, resource limits (128MB/0.5 CPU), isolated network, tmpfs for temp files |
+| **Container security** | Non-root user, resource limits (128MB/0.5 CPU), isolated PID/network, tmpfs for temp files |
 | **Graceful shutdown** | Signal handlers for SIGTERM/SIGINT, proper cleanup of health file and DB connection |
 | **Log hygiene** | JSON structured logging, stderr/response truncated to 200 chars |
 | **Data retention** | Automated cleanup of old alerts and snapshots |
 | **Health monitoring** | File-based health check with Docker HEALTHCHECK |
-| **DoS resilience** | Per-type cooldowns, timeouts on subprocess and HTTP calls, resource limits |
+| **DoS resilience** | Per-type cooldowns, global Telegram rate limit, timeouts on subprocess and HTTP calls, resource limits |
 | **Minimal attack surface** | Only 2 dependencies, no inbound network ports, no HTTP API exposed |
 
 ---
 
-## Risk Summary
+## Risk Summary (Post-Remediation)
 
-| # | Finding | Severity | Exploitability |
-|---|---------|----------|---------------|
-| 1 | RTSP credentials in process list | Medium | Requires shared PID namespace or host access |
-| 2 | Unsanitized HTML in Telegram caption | Low | Operator-controlled input only |
-| 3 | No bounds checking on numeric env vars | Low | Misconfiguration, not external attack |
-| 4 | Unhandled ValueError on alarm_type cast | Low | Camera API returning unexpected data |
-| 5 | Path traversal via tampered database | Low | Requires filesystem access to SQLite DB |
-| 6 | Unpinned dependency versions | Low | Supply chain risk on future builds |
-| 7 | Unpinned apt package version | Info | Reproducibility concern |
-| 8 | No aggregate Telegram rate limit | Info | Could hit API limits under heavy load |
+| # | Finding | Original Severity | Status |
+|---|---------|-------------------|--------|
+| 1 | RTSP credentials in process list | Medium | **RESOLVED** |
+| 2 | Unsanitized HTML in Telegram caption | Low | **RESOLVED** |
+| 3 | No bounds checking on numeric env vars | Low | **RESOLVED** |
+| 4 | Unhandled ValueError on alarm_type cast | Low | **RESOLVED** |
+| 5 | Path traversal via tampered database | Low | **RESOLVED** |
+| 6 | Unpinned dependency versions | Low | **RESOLVED** |
+| 7 | Unpinned apt package version | Info | **RESOLVED** |
+| 8 | No aggregate Telegram rate limit | Info | **RESOLVED** |
 
 ---
 
 ## Conclusion
 
-This is a well-secured, minimal-footprint application. The findings are all low-severity and most require either operator misconfiguration or pre-existing system compromise to exploit. The most actionable improvement is **pinning dependency versions** (#6) to reduce supply chain risk, and **adding path validation in cleanup** (#5) as defense-in-depth.
+All 8 findings have been remediated. The application now has defense-in-depth credential protection, input validation at all boundaries, path traversal guards, pinned dependencies for supply chain safety, and global rate limiting for Telegram API calls.

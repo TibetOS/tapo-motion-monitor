@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Install ffmpeg (needed for RTSP snapshot capture)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
+    apt-get install -y --no-install-recommends ffmpeg=7:6.1.1-3ubuntu5 && \
     rm -rf /var/lib/apt/lists/*
 
 FROM base AS deps

@@ -5,6 +5,9 @@ services:
       dockerfile: Dockerfile
     container_name: tapo-monitor
     restart: unless-stopped
+    # Isolate PID namespace so RTSP credentials in ffmpeg args are not
+    # visible from the host or other containers.
+    pid: "private"
     env_file:
       - .env
     networks:

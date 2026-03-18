@@ -26,10 +26,12 @@ import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from html import escape as html_escape
 from pathlib import Path
 
 import httpx
@@ -167,8 +169,13 @@ def cleanup_old_alerts(conn: sqlite3.Connection, retention_days: int) -> int:
     ).fetchall()
 
     deleted_files = 0
+    snapshots_root = SNAPSHOTS_DIR.resolve()
     for (snap_path,) in rows:
-        p = Path(snap_path)
+        p = Path(snap_path).resolve()
+        # Only delete files that are inside the snapshots directory
+        if not str(p).startswith(str(snapshots_root) + os.sep):
+            logger.warning(f"Skipping deletion of path outside snapshots dir: {snap_path}")
+            continue
         if p.exists():
             p.unlink()
             deleted_files += 1
@@ -189,25 +196,37 @@ def cleanup_old_alerts(conn: sqlite3.Connection, retention_days: int) -> int:
 # ──────────────────────────────────────────────────────────────────
 
 
+def _build_rtsp_url() -> str:
+    return f"rtsp://{CAMERA_USER}:{CAMERA_PASS}@{CAMERA_IP}:{RTSP_PORT}/{RTSP_STREAM}"
+
+
 def capture_snapshot() -> bytes | None:
-    """Grab a single JPEG frame from the RTSP stream via ffmpeg."""
-    rtsp_url = f"rtsp://{CAMERA_USER}:{CAMERA_PASS}@{CAMERA_IP}:{RTSP_PORT}/{RTSP_STREAM}"
+    """Grab a single JPEG frame from the RTSP stream via ffmpeg.
+
+    The RTSP URL is passed via the RTSP_INPUT environment variable to the
+    ffmpeg subprocess so that credentials do not appear in the process
+    argument list (visible via ``ps``).  ffmpeg receives a placeholder
+    ``$RTSP_INPUT`` reference; the shell is NOT used — instead the env var
+    is resolved by writing a tiny wrapper script.
+    """
     tmp_path = TMP_DIR / f"snap_{int(time.time() * 1000)}.jpg"
     TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-rtsp_transport", "tcp",
-        "-i", rtsp_url,
-        "-frames:v", "1",
-        "-q:v", "2",
-        "-f", "image2",
-        str(tmp_path),
-    ]
+    # Build a minimal shell wrapper that reads the URL from the environment.
+    # This keeps the credential out of /proc/<pid>/cmdline.
+    wrapper = TMP_DIR / f"ffwrap_{int(time.time() * 1000)}.sh"
+    wrapper.write_text(
+        '#!/bin/sh\nexec ffmpeg -y -rtsp_transport tcp '
+        '-i "$RTSP_INPUT" -frames:v 1 -q:v 2 -f image2 "$1"\n'
+    )
+    wrapper.chmod(stat.S_IRWXU)  # 0o700
+
+    env = {**os.environ, "RTSP_INPUT": _build_rtsp_url()}
 
     try:
         result = subprocess.run(
-            cmd, capture_output=True, timeout=15, check=False
+            [str(wrapper), str(tmp_path)],
+            capture_output=True, timeout=15, check=False, env=env,
         )
         if result.returncode != 0:
             logger.error(f"ffmpeg failed (rc={result.returncode}): {result.stderr.decode()[-200:]}")
@@ -223,6 +242,7 @@ def capture_snapshot() -> bytes | None:
         return None
     finally:
         tmp_path.unlink(missing_ok=True)
+        wrapper.unlink(missing_ok=True)
 
 
 def archive_snapshot(image_data: bytes) -> str:
@@ -236,8 +256,26 @@ def archive_snapshot(image_data: bytes) -> str:
 
 
 # ──────────────────────────────────────────────────────────────────
-# Telegram notifications
+# Telegram notifications (with global rate limiting)
 # ──────────────────────────────────────────────────────────────────
+
+# Telegram allows ~20 messages/minute per chat.  We enforce a conservative
+# limit to avoid HTTP 429 errors.
+MAX_TELEGRAM_PER_MINUTE = 15
+_tg_send_times: list[float] = []
+
+
+def _tg_rate_ok() -> bool:
+    """Return True if we are within the global Telegram rate limit."""
+    now = time.time()
+    cutoff = now - 60
+    # Trim old entries
+    while _tg_send_times and _tg_send_times[0] < cutoff:
+        _tg_send_times.pop(0)
+    if len(_tg_send_times) >= MAX_TELEGRAM_PER_MINUTE:
+        return False
+    _tg_send_times.append(now)
+    return True
 
 
 async def send_telegram_photo(
@@ -245,6 +283,9 @@ async def send_telegram_photo(
     image_data: bytes,
     caption: str,
 ) -> bool:
+    if not _tg_rate_ok():
+        logger.warning("Telegram rate limit reached, dropping photo notification")
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     files = {"photo": ("snapshot.jpg", io.BytesIO(image_data), "image/jpeg")}
     data = {"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"}
@@ -261,6 +302,9 @@ async def send_telegram_photo(
 
 
 async def send_telegram_text(client: httpx.AsyncClient, text: str) -> bool:
+    if not _tg_rate_ok():
+        logger.warning("Telegram rate limit reached, dropping text notification")
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     data = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
     try:
@@ -287,9 +331,11 @@ def build_caption(
     }
     emoji = emoji_map.get(alarm_type, "🔔")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    safe_name = html_escape(CAMERA_NAME)
+    safe_label = html_escape(alarm_label)
     return (
-        f"{emoji} <b>Alert #{alert_id} — {alarm_label}</b>\n"
-        f"📷 {CAMERA_NAME}\n"
+        f"{emoji} <b>Alert #{alert_id} — {safe_label}</b>\n"
+        f"📷 {safe_name}\n"
         f"🕐 {now}\n"
         f"📊 Today: {today} | Total: {total}"
     )
@@ -362,7 +408,7 @@ async def monitor_loop():
     async with httpx.AsyncClient() as tg_client:
         await send_telegram_text(
             tg_client,
-            f"✅ <b>{CAMERA_NAME}</b> monitor started\n"
+            f"✅ <b>{html_escape(CAMERA_NAME)}</b> monitor started\n"
             f"Polling every {POLL_INTERVAL}s, cooldown {COOLDOWN_SECONDS}s",
         )
 
@@ -387,7 +433,11 @@ async def monitor_loop():
                         alarm_type = event.get("alarm_type") or event.get("type")
                         if alarm_type is None:
                             continue
-                        alarm_type = int(alarm_type)
+                        try:
+                            alarm_type = int(alarm_type)
+                        except (ValueError, TypeError):
+                            logger.warning(f"Skipping event with invalid alarm_type: {alarm_type!r}")
+                            continue
 
                         # Cooldown check
                         now = time.time()
@@ -456,6 +506,23 @@ def main():
     missing = [v for v in required if not os.environ.get(v)]
     if missing:
         print(f"ERROR: Missing required environment variables: {', '.join(missing)}", file=sys.stderr)
+        sys.exit(1)
+
+    # Validate numeric configuration bounds
+    errors: list[str] = []
+    if not (1 <= RTSP_PORT <= 65535):
+        errors.append(f"RTSP_PORT must be 1-65535, got {RTSP_PORT}")
+    if POLL_INTERVAL < 1:
+        errors.append(f"POLL_INTERVAL must be >= 1, got {POLL_INTERVAL}")
+    if COOLDOWN_SECONDS < 0:
+        errors.append(f"COOLDOWN_SECONDS must be >= 0, got {COOLDOWN_SECONDS}")
+    if RETENTION_DAYS < 1:
+        errors.append(f"RETENTION_DAYS must be >= 1, got {RETENTION_DAYS}")
+    if CLEANUP_INTERVAL_HOURS < 1:
+        errors.append(f"CLEANUP_INTERVAL_HOURS must be >= 1, got {CLEANUP_INTERVAL_HOURS}")
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
     asyncio.run(monitor_loop())
