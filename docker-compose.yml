@@ -1,0 +1,36 @@
+services:
+  tapo-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tapo-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    networks:
+      - monitor-net
+    volumes:
+      - monitor-data:/data
+    tmpfs:
+      - /tmp/snapshots:size=50M
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+        reservations:
+          memory: 64M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  monitor-net:
+    name: tapo-monitor-network
+    driver: bridge
+
+volumes:
+  monitor-data:
+    name: tapo-monitor-data
