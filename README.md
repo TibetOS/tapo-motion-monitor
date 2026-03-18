@@ -1,6 +1,13 @@
 # Tapo Camera Motion Monitor
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://python.org)
+[![Raspberry Pi](https://img.shields.io/badge/Raspberry_Pi-compatible-A22846?logo=raspberrypi&logoColor=white)](https://www.raspberrypi.org/)
+
 Self-hosted, containerized Python service that monitors a TP-Link Tapo camera for motion events and sends Telegram notifications with snapshots.
+
+> Works with **Tapo C210**, **C200**, **C310**, **C320WS**, and other models that support RTSP + the local `pytapo` API.
 
 ## Features
 
@@ -177,3 +184,29 @@ docker compose down -v
 **Telegram not sending**: Verify bot token and chat ID. Make sure you sent `/start` to the bot first. Check logs for HTTP error codes.
 
 **High memory on Pi**: Switch to `stream2` (SD quality) for smaller snapshots. Increase `COOLDOWN_SECONDS` to reduce processing frequency.
+
+## Contributing
+
+Contributions are welcome! Whether it's bug reports, feature requests, or pull requests — all appreciated.
+
+1. Fork the repo
+2. Create a feature branch (`git checkout -b feat/my-feature`)
+3. Commit your changes (`git commit -m "feat: add my feature"`)
+4. Push to the branch (`git push origin feat/my-feature`)
+5. Open a Pull Request
+
+Please keep PRs focused on a single change and include a clear description.
+
+## Roadmap
+
+- [ ] Multi-camera support (monitor several Tapo cameras from one container)
+- [ ] ONVIF event subscription (push-based instead of polling)
+- [ ] Web dashboard for alert history and live snapshots
+- [ ] Webhook support (Home Assistant, ntfy, Pushover)
+- [ ] Snapshot GIF (stitch multiple frames around the event)
+
+Have an idea? [Open an issue](https://github.com/TibetOS/tapo-motion-monitor/issues/new).
+
+## License
+
+This project is licensed under the Apache License 2.0 — see the [LICENSE](LICENSE) file for details.
